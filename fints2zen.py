@@ -2,7 +2,9 @@
 
 
 #  from argparse import ArgumentParser
+import logging
 import os
+import sys
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
 from datetime import date as dtd
 from datetime import datetime
@@ -10,7 +12,7 @@ from getpass import getpass
 from pprint import pprint
 from re import search
 from sys import exit, stderr
-from uuid import uuid4
+from uuid import UUID, uuid5
 
 from cerberus import Validator
 from fints.client import FinTS3PinTanClient
@@ -31,6 +33,21 @@ First connection:
     * Get credentials for bank fin-ts (HBCI) and account info
 """
 
+log = logging.getLogger("fints2zen")
+
+# Never change it: the transaction IDs in ZenMoney are derived from it
+ID_NAMESPACE = UUID("8096b78f-345d-4667-89da-289ecd66e14c")
+# Like 409 Conflict: some bank transactions look like existing ones
+EXIT_HELD = 49
+HOLD_WINDOW_DAYS = 7
+
+
+def is_deterministic(tr_id: str) -> bool:
+    try:
+        return UUID(tr_id).version == 5
+    except ValueError:
+        return False
+
 
 class InterTransaction(tuple):
     """
@@ -49,25 +66,52 @@ class InterTransactions(list):
     def keys(self):
         return [i[0] for i in self]
 
-    def compare_to(self, obj):
-        s_only = self[:]
-        o_only = obj[:]
-        both = []
-        for s in s_only[:]:
-            try:
-                index = [o[0] for o in o_only].index(s[0])
-                both.append(((s[0]), ()))
-                del o_only[index]
-                s_only.remove(s)
-            except ValueError:
+    def compare_to(self, bank: "InterTransactions", deleted_ids: set) -> tuple:
+        """
+        self is zenmoney, returns (only_zen, both, upload, held)
+        held is a list of (bank_transaction, [nearby zen transactions])
+        """
+        known_ids = {z[1]["id"] for z in self} | deleted_ids
+        both = [b for b in bank if b[1]["id"] in known_ids]
+        matched_ids = {b[1]["id"] for b in both}
+        zen_rest = [z for z in self if z[1]["id"] not in matched_ids]
+        # Transactions uploaded before the deterministic IDs
+        legacy = [z for z in zen_rest if not is_deterministic(z[1]["id"])]
+
+        only_bank = []
+        for b in bank:
+            if b[1]["id"] in known_ids:
                 continue
-        s_only.sort()
-        o_only.sort()
+            index = next((i for i, z in enumerate(legacy) if z[0] == b[0]), None)
+            if index is None:
+                only_bank.append(b)
+                continue
+            both.append(b)
+            del legacy[index]
+
+        upload, held = [], []
+        for b in only_bank:
+            b_date = dtd.fromisoformat(b[0][0])
+            near = [
+                z
+                for z in legacy
+                if z[0][1:] == b[0][1:]
+                and abs((dtd.fromisoformat(z[0][0]) - b_date).days) <= HOLD_WINDOW_DAYS
+            ]
+            if near:
+                held.append((b, near))
+            else:
+                upload.append(b)
+
+        only_zen = legacy + [z for z in zen_rest if is_deterministic(z[1]["id"])]
+        only_zen.sort()
         both.sort()
+        upload.sort()
         return (
-            InterTransactions(s_only),
+            InterTransactions(only_zen),
             InterTransactions(both),
-            InterTransactions(o_only),
+            InterTransactions(upload),
+            held,
         )
 
 
@@ -163,9 +207,10 @@ class FinTs(object):
                 continue
 
         if matched:
-            stderr.write(
-                f"Failed to parse the payment date, using the booking date "
-                f"{booking_date}: {string!r}\n"
+            log.warning(
+                "Failed to parse the payment date, using the booking date %s: %r",
+                booking_date,
+                string,
             )
         return str(booking_date)
 
@@ -178,6 +223,7 @@ class FinTs(object):
         transfer_uuid: zenmoney account UUID for default withdraw
         """
         transactions = InterTransactions()
+        occurrences = {}  # type: dict
         for tr in self.transactions[iban]:
             tr = tr.data
             date = self._get_date(str(tr["purpose"]), tr["date"])
@@ -212,6 +258,18 @@ class FinTs(object):
 
             currency = tr["currency"]
 
+            # Only structured fields: purpose and applicant_iban differ between
+            # mt-940 4.x and 5.x
+            id_fields = (
+                iban,
+                tr["date"].isoformat(),
+                f"{tr['amount'].amount:.2f}",
+                currency,
+            )
+            n = occurrences.get(id_fields, 0)
+            occurrences[id_fields] = n + 1
+            tr_id = str(uuid5(ID_NAMESPACE, "|".join(id_fields + (str(n),))))
+
             comment = tr["purpose"]
             transactions.append(
                 InterTransaction(
@@ -228,7 +286,7 @@ class FinTs(object):
                             "originalPayee": payee.strip(),
                             "payee": payee.strip(),
                             "comment": comment,
-                            "id": str(uuid4()),
+                            "id": tr_id,
                             # '__raw': tr,
                         },
                     )
@@ -298,6 +356,13 @@ class Zen(object):
             )
 
         return transactions
+
+    def deleted_ids(self, account_uuid: str) -> set:
+        return {
+            tr.id
+            for tr in self.diff.transaction.by_account(account_uuid)
+            if tr.deleted
+        }
 
 
 v = Validator(
@@ -459,10 +524,13 @@ def parse_args() -> Namespace:
         "-m",
         "--mode",
         default="bulk",
-        choices=["bulk", "serial", "dry-run"],
+        choices=["bulk", "serial", "dry-run", "dump-ids"],
         help='"bulk" - send all transactions without approval,'
         ' "serial" - approve each transaction,'
-        ' "dry-run" - only prints transactions to sync',
+        ' "dry-run" - only prints transactions to sync,'
+        ' "dump-ids" - prints bank transaction IDs to compare hosts.'
+        f" Exits with {EXIT_HELD} if transactions looking like existing"
+        " ones were held back",
     )
     return parser.parse_args()
 
@@ -472,24 +540,64 @@ def bulk_send(zen: Zen, transactions: list) -> None:
     zen.api.diff(diff)
 
 
-def serial_send(zen: Zen, transactions: list) -> None:
+def serial_send(zen: Zen, transactions: list, held: dict) -> int:
+    """
+    held maps transaction ID to the nearby zenmoney transactions
+    Returns the amount of declined held transactions
+    """
+    declined_held = 0
     for tr in transactions:
+        pprint(tr)
+        near = held.get(tr["id"])
+        if near:
+            print("HELD, looks like:")
+            for z in near:
+                pprint(z[1])
         if bool(int(input("1=Yes, 0=No [_1_/0]: ") or 1)):
             diff = Diff(serverTimestamp=timestamp(), transaction=[tr])
             zen.api.diff(diff)
+        elif near:
+            declined_held += 1
+    return declined_held
+
+
+def log_held(b: InterTransaction, near: list) -> None:
+    tr = b[1]
+    log.warning(
+        "Held %s %s %s %r %r, looks like %s",
+        b[0][0],
+        b[0][1],
+        b[0][2],
+        tr["payee"],
+        tr["comment"],
+        ", ".join(f"{z[1]['id']} on {z[0][0]}" for z in near),
+    )
 
 
 def main():
+    logging.basicConfig(format="%(levelname)s: %(message)s")
+    log.setLevel(logging.INFO)
+    # stdout and stderr share the log file in the systemd unit, keep the order
+    sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
     args = parse_args()
     config = get_config(args.config)
-    server_timestamp = int(datetime.now().timestamp() - (3600 * 24 * 365 * 3))
-    zen = Zen(config["zenmoney"]["token"], server_timestamp)
     bank = FinTs(
         config["bank"]["blz"],
         config["bank"]["username"],
         config["bank"]["pin"],
         config["bank"]["url"],
     )
+    if args.mode == "dump-ids":
+        for iban, account in config["accounts"]:
+            for b in bank.get_transactions(
+                iban, account, config["zenmoney"]["withdraw_account"]
+            ):
+                print(iban, *b[0], b[1]["id"])
+        return
+
+    server_timestamp = int(datetime.now().timestamp() - (3600 * 24 * 365 * 3))
+    zen = Zen(config["zenmoney"]["token"], server_timestamp)
+    held_left = 0
     for pair in range(len(config["accounts"])):
         z_transactions = zen.get_transactions(config["accounts"][pair][1])
         b_transactions = bank.get_transactions(
@@ -497,35 +605,55 @@ def main():
             config["accounts"][pair][1],
             config["zenmoney"]["withdraw_account"],
         )
-        (only_zen, both, only_bank) = z_transactions.compare_to(b_transactions)
-        print(
-            'Pair "{} to {}".\n'
-            "Amount of transactions only in bank: {}\n"
-            "Amount of transactions only in zenmoney: {}\n"
-            "Already synced: {}".format(
-                config["accounts"][pair][0],
-                config["accounts"][pair][1],
-                len(only_bank),
-                len(only_zen),
-                len(both),
-            )
+        (only_zen, both, upload, held) = z_transactions.compare_to(
+            b_transactions, zen.deleted_ids(config["accounts"][pair][1])
         )
-        if not only_bank:
+        log.info(
+            'Pair "%s to %s". Only in bank: %s, held: %s,'
+            " only in zenmoney: %s, already synced: %s",
+            config["accounts"][pair][0],
+            config["accounts"][pair][1],
+            len(upload),
+            len(held),
+            len(only_zen),
+            len(both),
+        )
+        for b, near in held:
+            log_held(b, near)
+
+        to_send = list(upload)
+        if args.mode == "serial":
+            to_send += [b for b, _ in held]
+        else:
+            held_left += len(held)
+        if not to_send:
             continue
-        bank_to_zen = [Transaction(user=zen.diff.user[0].id, **i[1]) for i in only_bank]
+        bank_to_zen = [Transaction(user=zen.diff.user[0].id, **i[1]) for i in to_send]
         try:
             suggest = zen.api.suggest(ZenObjectsList(bank_to_zen))
         except ZenMoneyException as e:
             print(e.response.__dict__)
             raise
+        if sorted(s["id"] for s in suggest) != sorted(t.id for t in bank_to_zen):
+            log.error("ZenMoney suggest changed the transaction IDs, nothing is sent")
+            exit(1)
+
+        if args.mode == "serial":
+            held_left += serial_send(
+                zen, suggest, {b[1]["id"]: near for b, near in held}
+            )
+            continue
 
         print("Transactions to sync: ")
         pprint(suggest)
         if args.mode == "bulk":
             bulk_send(zen, suggest)
 
-        if args.mode == "serial":
-            serial_send(zen, suggest)
+    if held_left:
+        log.warning(
+            "%s transactions held back, check them with --mode serial", held_left
+        )
+        exit(EXIT_HELD)
 
 
 if __name__ == "__main__":
