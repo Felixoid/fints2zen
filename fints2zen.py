@@ -117,58 +117,57 @@ class FinTs(object):
     @staticmethod
     def _get_date(string: str, booking_date: dtd) -> str:
         """
-        Accepts array from transaction info, returns the date
-        First tries to get data from regexp+string format
-        Then removes spaces from info string and tries to get isoformat
-        Then returns date 'Buchung' (booking)
+        Returns the payment date found in the transaction purpose,
+        or the booking date if there is none.
+        Dates without a year get it from the booking date.
         """
+        # Never strptime without %Y: Python 3.15 changes that behavior.
+        # 2000 is a leap year, so 29.02 passes; the real year is set later.
+        dummy_year = 2000
 
-        def general_match(date_str: str, date_fmt: str) -> dtd:
-            return datetime.strptime(date_str, date_fmt).date()
+        def parse(date_str: str, date_fmt: str) -> tuple:
+            if "%Y" in date_fmt:
+                return datetime.strptime(date_str, date_fmt).date(), True
+            try:
+                date = datetime.strptime(
+                    f"{date_str} {dummy_year}", f"{date_fmt} %Y"
+                ).date()
+            except ValueError:
+                if not date_fmt.endswith("ARN"):
+                    raise
+                # Bools-t like 08.12360904ARN has a broken time part
+                date = datetime.strptime(
+                    f"{date_str[:5]} {dummy_year}", "%d.%m %Y"
+                ).date()
+            return date, False
 
-        def arn_match(date_str: str, date_fmt: str) -> dtd:
-            if date_str.endswith("ARN") and date_fmt.endswith("ARN"):
-                # Trying to mitigate bools-t like 08.12360904ARN
-                date_str = date_str[:5]
-                date_fmt = "%d.%m"
-                try:
-                    return datetime.strptime(date_str, date_fmt).date()
-                except ValueError:
-                    return leap_year(date_str, "%d.%m")
-            raise ValueError("Non-ARN")
-
-        def leap_year(date_str: str, date_fmt: str) -> dtd:
-            if "29.02" in date_str:
-                # So, here's another bools-t.
-                # 29.02 is out of range, so the year must be passed
-                yr = datetime.now().year
-                date_str = f"{date_str}.{yr}"
-                return datetime.strptime(date_str, f"{date_fmt}.%Y").date()
-            raise ValueError("Non-leap year")
-
-        funcs = (general_match, arn_match, leap_year)
-
-        date = None
-        for pattern in FinTs.date_patterns:
-            s = search(pattern[0], string)
-            if s:
-                for f in funcs:
-                    try:
-                        date = f(s[0], pattern[1])
-                        break
-                    except ValueError:
-                        continue
-                if date is not None:
-                    break
-
-        if date is None:
-            date = booking_date
-        if date.year == 1900:
+        matched = False
+        for pattern, fmt in FinTs.date_patterns:
+            s = search(pattern, string)
+            if not s:
+                continue
+            matched = True
+            try:
+                date, has_year = parse(s[0], fmt)
+            except ValueError:
+                continue
+            if has_year:
+                return str(date)
+            year = booking_date.year
             if booking_date.month == 1 and date.month == 12:
-                date = date.replace(year=booking_date.year - 1)
-            else:
-                date = date.replace(year=booking_date.year)
-        return str(date)
+                year -= 1
+            try:
+                return str(date.replace(year=year))
+            except ValueError:
+                # 29.02 in a non-leap year
+                continue
+
+        if matched:
+            stderr.write(
+                f"Failed to parse the payment date, using the booking date "
+                f"{booking_date}: {string!r}\n"
+            )
+        return str(booking_date)
 
     def get_transactions(
         self, iban: str, account_uuid: str, transfer_uuid: str
