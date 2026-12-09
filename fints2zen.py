@@ -120,7 +120,11 @@ class FinTs(object):
     Class for data from FinTS banking API
     """
 
+    # TODO: a DatePattern NamedTuple (regex, fmt, example) with a test over
+    # all examples would turn the comments below into checked data
     date_patterns = (
+        # Card payments, the amount may follow: KAUFUMSATZ19.05 381.20013504ARN
+        (r"KAUFUMSATZ\d\d\.\d\d", "KAUFUMSATZ%d.%m"),
         (r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", "%Y-%m-%dT%H:%M:%S"),  # 2019-02-12T17:05:47
         (r"\d{4}\.\d\d\.\d\dT\d\d\.\d\d\.\d\d", "%Y.%m.%dT%H.%M.%S"),
         (r"\d\d\.\d\d \d{6}", "%d.%m %H%M%S"),  # 14.02 163532 : 14.02163532ARN
